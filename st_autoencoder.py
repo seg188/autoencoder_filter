@@ -29,7 +29,10 @@ class TemporalEncoder(nn.Module):
 
     def forward(self, x):
         # x: (B,1,T)
-        return self.tcn(x)   # (B,C_t,T)
+        #print('TCN encoder 0:', x.size())
+        x = self.tcn(x)   # (B,C_t,T)
+        #print('TCN encoder 1:', x.size())
+        return x
 
 class TemporalDecoder(nn.Module):
     """
@@ -46,17 +49,27 @@ class TemporalDecoder(nn.Module):
         )
 
     def forward(self, x):
-        return self.tcn(x)  # (B,1,T)
+        #print('TCN decoder 0:', x.size())
+        x = self.tcn(x)   # (B,C_t,T)
+        #print('TCN decoder 1:', x.size())
+        return x
+
 
 class GCNNEncoder(nn.Module):
     def __init__(self, in_channels, hidden=32):
         super().__init__()
         self.r2_act = gspaces.Rot2dOnR2(N=4)   # C4 symmetry
 
+        #in_type  = enn.FieldType(self.r2_act, in_channels * [self.r2_act.trivial_repr])
+        #h_type   = enn.FieldType(self.r2_act, hidden * [self.r2_act.regular_repr])
+        #h2_type  = enn.FieldType(self.r2_act, (hidden*2) * [self.r2_act.regular_repr])
+        #out_type = enn.FieldType(self.r2_act, (hidden*4) * [self.r2_act.regular_repr])
+
         in_type  = enn.FieldType(self.r2_act, in_channels * [self.r2_act.trivial_repr])
-        h_type   = enn.FieldType(self.r2_act, hidden * [self.r2_act.regular_repr])
+        h_type   = enn.FieldType(self.r2_act, (hidden*4) * [self.r2_act.regular_repr])
         h2_type  = enn.FieldType(self.r2_act, (hidden*2) * [self.r2_act.regular_repr])
-        out_type = enn.FieldType(self.r2_act, (hidden*4) * [self.r2_act.regular_repr])
+        out_type = enn.FieldType(self.r2_act, (hidden) * [self.r2_act.regular_repr])
+
 
         self.block1 = enn.SequentialModule(
             enn.R2Conv(in_type, h_type, kernel_size=3, padding=1),
@@ -64,7 +77,7 @@ class GCNNEncoder(nn.Module):
         )
 
         self.block2 = enn.SequentialModule(
-            enn.R2Conv(h_type, h2_type, kernel_size=3, padding=1),
+            enn.R2Conv(h_type, h2_type, kernel_size=3, padding=1, stride=2),
             enn.ReLU(h2_type)
         )
 
@@ -79,9 +92,13 @@ class GCNNEncoder(nn.Module):
         """
         x: enn.GeometricTensor of shape (B, in_channels, H, W)
         """
+        #print('GCNN block 0:', x.size())
         x = self.block1(x)
+        #print('GCNN block 1:', x.size())
         x = self.block2(x)
+        #print('GCNN block 2:', x.size())
         x = self.block3(x)
+        #print('GCNN block 3:', x.size())
         return x
 
 class GCNNDecoder(nn.Module):
@@ -93,29 +110,38 @@ class GCNNDecoder(nn.Module):
         out_channels = Ct * T
 
         h2_type  = enn.FieldType(self.r2_act, (hidden*2) * [self.r2_act.regular_repr])
-        h_type   = enn.FieldType(self.r2_act, hidden * [self.r2_act.regular_repr])
+        h_type   = enn.FieldType(self.r2_act, (hidden*4) * [self.r2_act.regular_repr])
         out_type = enn.FieldType(self.r2_act, out_channels * [self.r2_act.trivial_repr])
+        
+        #h2_type  = enn.FieldType(self.r2_act, (hidden*2) * [self.r2_act.regular_repr])
+        #h_type   = enn.FieldType(self.r2_act, hidden * [self.r2_act.regular_repr])
+        #out_type = enn.FieldType(self.r2_act, out_channels * [self.r2_act.trivial_repr])
 
         self.block1 = enn.SequentialModule(
             enn.R2Conv(in_type, h2_type, kernel_size=3, padding=1),
             enn.ReLU(h2_type)
         )
-
+        
         self.block2 = enn.SequentialModule(
-            enn.R2Conv(h2_type, h_type, kernel_size=3, padding=1),
-            enn.ReLU(h_type)
+             enn.R2Upsampling(h2_type, scale_factor=2),
+        #    enn.R2Conv(h2_type, h_type, kernel_size=3, padding=1),
+             #enn.ReLU(h_type)
         )
 
         self.block3 = enn.SequentialModule(
-            enn.R2Conv(h_type, out_type, kernel_size=3, padding=1)
+            enn.R2Conv(h2_type, out_type, kernel_size=3, padding=1)
         )
 
         self.out_type = out_type
 
     def forward(self, x):
+        #print('GCNN-d block 0:', x.size())
         x = self.block1(x)
+        #print('GCNN-d block 1:', x.size())
         x = self.block2(x)
+        #print('GCNN-d block 2:', x.size())
         x = self.block3(x)
+        #print('GCNN-d block 3:', x.size())
         return x
         
 class SpatioTemporalAutoencoderFull(nn.Module):
@@ -149,14 +175,18 @@ class SpatioTemporalAutoencoderFull(nn.Module):
         x = x.reshape(B*H*W, 1, T)
         t_feat = self.temporal_encoder(x)   # (B*H*W, Ct, T)
         t_feat = t_feat.reshape(B, H, W, self.Ct, T)
+
         # reorder to (B, Ct*T, H, W)
         t_feat = t_feat.permute(0,3,4,1,2).reshape(B, self.Ct*self.T, H, W)
+
+        ##print('temporal encoded size:', t_feat.size())
 
         # --- Wrap for GCNN ---
         g_x = enn.GeometricTensor(t_feat, self.in_type)
 
         # --- Spatial GCNN encoder ---
         latent = self.encoder(g_x)
+        ##print('latent GCNN encoded size:', latent.size())
 
         # --- Spatial GCNN decoder ---
         dec = self.decoder(latent)
@@ -316,7 +346,7 @@ class H5FullDataset(Dataset):
                 dataset_name = list(f.keys())[0]
             self.data = f[dataset_name][()] 
 
-        print(f"Loaded dataset '{dataset_name}' from {h5_file_path} with shape {self.data.shape}")
+        #print(f"Loaded dataset '{dataset_name}' from {h5_file_path} with shape {self.data.shape}")
 
     def __len__(self):
         return self.data.shape[0]
